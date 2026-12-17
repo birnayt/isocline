@@ -320,10 +320,20 @@ def build_standardized_atom(
     rho_kd: np.ndarray,
     psi_kg: np.ndarray,
     X: np.ndarray,
+    return_phi_cell: bool = False,
 ):
     """Continuous direct-standardization to reference measure w_k (zero hard 50% donor drop!).
     Donors with partial overlap cov_d in (0, 1] are smoothly reweighted and automatically downweighted
     in Fisher information via exact propagated variance kappa_out / rho_out.
+
+    When ``return_phi_cell=True``, also returns a design-blind plug-in per-donor, per-gene cell-level
+    dispersion matrix ``phi_cell_dg`` for stratum-restricted genes whose counts concentrate in a subset
+    of strata. Under ``Var(C_kdg) = kappa_kd * mu_kdg + rho_kd * psi_kg * mu_kdg^2`` with pooled stratum
+    rates ``lambda_kg``, the quadratic term is ``sum_k (w_eff_k^2 * rho_kd * psi_kg * lambda_kg^2) / lambda_bar^2``
+    and any excess linear shot-noise factor ``max(kappa_dg - kappa_out_d, 0)`` is folded in as a bounded
+    plug-in term ``min(k_excess / max(mu_est, 1.0), 20.0)`` (exact at ``mu = mu_est``, conservative one-sided
+    clamp for low-alpha strata, understated when ``mu_out < 1``; reduces identically to ``rho_out * psi_out``
+    in the K=1 / bulk limit).
     """
     K, D, G = C_kdg.shape
     p = X.shape[1]
@@ -358,7 +368,37 @@ def build_standardized_atom(
     kappa_out = np.where(active, k_num / np.maximum(L_out, 1e-12), 1.0)
     rho_out = np.where(active, r_num / np.maximum(L_out ** 2, 1e-12), 1.0)
     psi_out = np.sum(wk[:, None] * psi_kg[supp], axis=0)
-    return C_out, L_out, kappa_out, rho_out, psi_out
+    if not return_phi_cell:
+        return C_out, L_out, kappa_out, rho_out, psi_out
+
+    L_supp_tot = np.maximum(L_kd[supp].sum(axis=1), 1e-12)
+    lam_sg = C_kdg[supp].sum(axis=1) / L_supp_tot[:, None]
+    phi_cell_dg = rho_out[:, None] * psi_out[None, :]
+    for d in range(D):
+        if not active[d]:
+            continue
+        pres = L_kd[supp, d] > 0
+        cov_d = float(np.sum(wk[pres]))
+        if cov_d <= 1e-12:
+            continue
+        ii_p = np.where(pres)[0]
+        k_ids = supp[ii_p]
+        w_eff = wk[ii_p] / cov_d
+        alpha_p = w_eff * L_out[d] / L_kd[k_ids, d]
+        lam_p = lam_sg[ii_p]
+        lam_bar = w_eff @ lam_p
+        pos_g = lam_bar > 1e-18
+        if not np.any(pos_g):
+            continue
+        lam_pos = lam_p[:, pos_g]
+        lb_pos = lam_bar[pos_g]
+        w2_r_psi = (w_eff ** 2 * rho_kd[k_ids, d])[:, None] * psi_kg[k_ids][:, pos_g]
+        quad_dg = np.sum(w2_r_psi * (lam_pos ** 2), axis=0) / (lb_pos ** 2)
+        k_eff_g = np.sum((alpha_p * w_eff * kappa_kd[k_ids, d])[:, None] * lam_pos, axis=0) / lb_pos
+        k_excess = np.maximum(k_eff_g - kappa_out[d], 0.0)
+        mu_est = np.maximum(L_out[d] * lb_pos, 1.0)
+        phi_cell_dg[d, pos_g] = quad_dg + np.minimum(k_excess / mu_est, 20.0)
+    return C_out, L_out, kappa_out, rho_out, psi_out, phi_cell_dg
 
 
 def combine_weighted_simes(p_mg: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:

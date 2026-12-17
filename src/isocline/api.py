@@ -540,10 +540,14 @@ def de(
     # Single continuous harmonic-mean donor-overlap reference measure pi_k (zero 75%/50% cliff!)
     pi_k = compute_overlap_reference_measure(L_kd, valid_strata)
     reference_measure_mode = "continuous_overlap"
-    atom_glob = build_standardized_atom(pi_k, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X) if pi_k.sum() > 1e-12 else None
+    atom_glob = (
+        build_standardized_atom(pi_k, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X, return_phi_cell=True)
+        if pi_k.sum() > 1e-12
+        else None
+    )
 
     if atom_glob is not None:
-        C_g, L_g, k_g, r_g, psi_g = atom_glob
+        C_g, L_g, k_g, r_g, psi_g, phi_cell_g = atom_glob
     else:
         warnings.warn(
             "No identifiable micro-stratum spans full donor design rank; "
@@ -558,10 +562,12 @@ def de(
         k_g = np.ones(D, dtype=np.float64)
         r_g = np.where(L_g > 0, np.sum(rho_kd * (L_kd ** 2), axis=0) / np.maximum(L_g ** 2, 1e-30), 1.0)
         psi_g = np.mean(psi_kg, axis=0)
+        phi_cell_g = None
 
     n_donors_used_global = int(np.sum(L_g > 0))
     res_glob = fit_isocline_atom(
         C_g, L_g, k_g, r_g, psi_g, X, X0, X1,
+        phi_cell_override=phi_cell_g,
         block_id=block_id, offset_dg=off_dg, weights_dg=wt_dg,
         lfc_threshold=float(lfc_threshold), run_shrink=True, warn_low_df=True, backend=b,
     )
@@ -601,14 +607,16 @@ def de(
                     continue
                 w_pos = np.zeros(K, dtype=np.float64); w_pos[std_strata] = v_pos / v_pos.sum()
                 w_neg = np.zeros(K, dtype=np.float64); w_neg[std_strata] = v_neg / v_neg.sum()
-                ap = build_standardized_atom(w_pos, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X)
-                an = build_standardized_atom(w_neg, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X)
+                ap = build_standardized_atom(w_pos, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X, return_phi_cell=True)
+                an = build_standardized_atom(w_neg, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X, return_phi_cell=True)
                 if ap is None or an is None:
                     continue
-                Cp, Lp, kp, rp, psip = ap
-                Cn, Ln, kn, rn, psin = an
+                Cp, Lp, kp, rp, psip, phi_cell_p = ap
+                Cn, Ln, kn, rn, psin, phi_cell_n = an
                 res_m = fit_paired_isocline_atom(
-                    Cn, Cp, Ln, Lp, kn, kp, rn, rp, psin, psip, X, X0, X1, lfc_threshold=float(lfc_threshold), backend=b,
+                    Cn, Cp, Ln, Lp, kn, kp, rn, rp, psin, psip, X, X0, X1,
+                    phi_cell_n_override=phi_cell_n, phi_cell_p_override=phi_cell_p,
+                    lfc_threshold=float(lfc_threshold), backend=b,
                 )
                 p_modes.append(res_m["pval"])
                 w_modes.append(1.0 / (1.0 + lam_c[r_i]))

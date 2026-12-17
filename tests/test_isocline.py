@@ -748,3 +748,102 @@ def test_random_intercept_stage_b_keeps_null_fold_changes_centred():
     assert abs(float(np.nanmedian(r.table["log2fc"].values))) < 0.08
     assert float((r.table["pval"].values < 0.05).mean()) < 0.09
     assert int((r.table["padj"].values < 0.05).sum()) == 0
+
+
+def _available_backends():
+    backends = ["cpp", "numpy"]
+    if cuda_available():
+        backends.append("cuda")
+    return backends
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_standardized_atom_plugin_stratum_restricted_variance_and_invariance(backend):
+    """Regression test: plug-in phi_cell_dg captures stratum-restricted gene variance across
+    standardized atoms, reduces identically to rho*psi in the K=1 bulk limit, is donor/gene
+    permutation invariant, and prevents false discoveries on stratum-restricted null markers."""
+    from isocline.manifold import build_standardized_atom
+
+    rng = np.random.default_rng(612)
+    K, D, G = 6, 8, 120
+    X = np.column_stack([np.ones(D), np.array([0] * 4 + [1] * 4, dtype=float)])
+    w_k = np.full(K, 1.0 / K)
+    L_kd = rng.uniform(5e4, 1.5e5, size=(K, D))
+    L_kd[0, :4] *= 0.15  # low coverage in stratum 0 for half the donors -> high alpha reweighting
+    kappa_kd = np.ones((K, D), dtype=np.float64)
+    rho_kd = np.full((K, D), 0.02, dtype=np.float64)
+    rho_kd[0] = 0.20
+    psi_kg = np.full((K, G), 0.5, dtype=np.float64)
+    psi_kg[0, 0] = 15.0  # stratum-0 restricted overdispersed gene
+
+    C_kdg = rng.poisson(20.0, size=(K, D, G)).astype(np.float64)
+    C_kdg[:, :, 0] = 0.0
+    C_kdg[0, :, 0] = rng.poisson(40.0, size=D).astype(np.float64)
+
+    C_out, L_out, k_out, r_out, psi_out, phi_dg = build_standardized_atom(
+        w_k, C_kdg, L_kd, kappa_kd, rho_kd, psi_kg, X, return_phi_cell=True
+    )
+    scalar_phi = r_out[:, None] * psi_out[None, :]
+    assert np.all(phi_dg[:, 0] > 5.0 * scalar_phi[:, 0])
+
+    # K=1 bulk limit reduces identically to rho_out * psi_out
+    _, _, _, r1, psi1, phi1 = build_standardized_atom(
+        np.array([1.0]), C_kdg[:1], L_kd[:1], kappa_kd[:1], rho_kd[:1], psi_kg[:1], X, return_phi_cell=True
+    )
+    assert np.allclose(phi1, r1[:, None] * psi1[None, :], rtol=1e-12, atol=1e-12)
+
+    # Exact donor & gene permutation invariance
+    pd_ord = rng.permutation(D)
+    pg_ord = rng.permutation(G)
+    _, _, _, _, _, phi_perm = build_standardized_atom(
+        w_k,
+        C_kdg[:, pd_ord, :][:, :, pg_ord],
+        L_kd[:, pd_ord],
+        kappa_kd[:, pd_ord],
+        rho_kd[:, pd_ord],
+        psi_kg[:, pg_ord],
+        X[pd_ord],
+        return_phi_cell=True,
+    )
+    inv_d = np.argsort(pd_ord)
+    inv_g = np.argsort(pg_ord)
+    assert np.allclose(phi_dg, phi_perm[np.ix_(inv_d, inv_g)], rtol=1e-12, atol=1e-12)
+
+    # End-to-end null calibration on standardized discrete strata with a stratum-restricted null burst gene
+    N_per = 180
+    N = D * N_per
+    d_idx = np.repeat(np.arange(D), N_per)
+    s_idx = np.tile(np.repeat(np.arange(K), N_per // K), D)
+    Y = rng.poisson(2.0, size=(N, G)).astype(np.float64)
+    Y[:, 0] = 0.0
+    m0 = s_idx == 0
+    burst = m0 & (rng.random(N) < 0.05)
+    Y[burst, 0] = rng.poisson(30.0, size=int(burst.sum()))
+    obs = pd.DataFrame({
+        "d": [f"D{i}" for i in d_idx],
+        "c": ["B" if i >= 4 else "A" for i in d_idx],
+        "st": [f"S{s}" for s in s_idx],
+    })
+    res = isocline.de(ad.AnnData(X=sp.csr_matrix(Y), obs=obs), "d", "~ c", "c[T.B]", strata_key="st", backend=backend)
+    assert float(res.table["padj"].values[0]) > 0.05
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_single_cell_burst_psi_untruncated(backend):
+    """Regression test: a single stray burst cell in a 300-cell stratum retains psi_cell > 50
+    instead of truncating at the old 20.0 cap."""
+    from isocline.math_core import compute_strata_sufficient_stats
+
+    rng = np.random.default_rng(707)
+    D, n_per, G = 8, 300, 120
+    N = D * n_per
+    d_idx = np.repeat(np.arange(D), n_per)
+    st_idx = np.zeros(N, dtype=np.int64)
+    Y = rng.poisson(0.25, size=(N, G)).astype(np.float64)
+    Y[:, 0] = 0.0
+    for d in (0, 2, 4, 6):
+        Y[d * n_per, 0] = 200.0
+    stats_out = compute_strata_sufficient_stats(sp.csr_matrix(Y), d_idx, st_idx, K=1, D=D, backend=backend)
+    assert float(stats_out["psi_cell"][0, 0]) > 50.0, (
+        f"psi_cell truncated to {stats_out['psi_cell'][0, 0]:.2f} on backend={backend}"
+    )

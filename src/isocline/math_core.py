@@ -345,9 +345,9 @@ def compute_strata_sufficient_stats(
                     prior_m[mb] = np.median(p_m[mb])
             med_tot = max(float(np.median(tot_g[expr])), 10.0)
             w_g = tot_g[expr] / (tot_g[expr] + med_tot)
-            psi_cell[k, expr] = np.clip(w_g * p_m + (1.0 - w_g) * prior_m, 0.0, 20.0)
+            psi_cell[k, expr] = np.clip(w_g * p_m + (1.0 - w_g) * prior_m, 0.0, 500.0)
         else:
-            psi_cell[k] = np.clip(psi_raw[k], 0.0, 20.0)
+            psi_cell[k] = np.clip(psi_raw[k], 0.0, 500.0)
 
     return {
         "C": C, "L": L, "kappa": kappa, "rho": rho, "psi_cell": psi_cell,
@@ -381,7 +381,9 @@ def _binned_median_trend(x_vals: np.ndarray, y_vals: np.ndarray, max_bins: int =
     return np.full(n, float(np.median(y_vals)), dtype=np.float64), False
 
 
-def fit_smooth_dispersion_trend(C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X, offset_dg=None, block_id=None):
+def fit_smooth_dispersion_trend(
+    C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X, offset_dg=None, block_id=None, phi_cell_override=None
+):
     """Estimate smooth mean-dispersion trend tau2_trend(log_mean_g), projecting out block intercepts when given."""
     D, G = C_dg.shape
     p = X.shape[1]
@@ -396,6 +398,11 @@ def fit_smooth_dispersion_trend(C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X, of
     ra = rho_d[active]
     Ca = C_dg[active]
     off_a = 0.0 if offset_dg is None else offset_dg[active]
+    phi_cell_a = (
+        np.asarray(phi_cell_override, dtype=np.float64)[active]
+        if phi_cell_override is not None
+        else ra[:, None] * psi_g[None, :]
+    )
 
     y_init = np.log((Ca + 0.5 * ka[:, None]) / La[:, None]) - off_a
     if block_id is not None:
@@ -425,7 +432,7 @@ def fit_smooth_dispersion_trend(C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X, of
 
     mu0 = La[:, None] * np.exp(np.clip(eta_hat + off_a, -20.0, 20.0))
     one_m_h = np.maximum(1.0 - h_diag, 0.05)[:, None]
-    ss_num = np.sum((Ca - mu0) ** 2 - one_m_h * (ka[:, None] * mu0 + ra[:, None] * psi_g[None, :] * (mu0 ** 2)), axis=0)
+    ss_num = np.sum((Ca - mu0) ** 2 - one_m_h * (ka[:, None] * mu0 + phi_cell_a * (mu0 ** 2)), axis=0)
     ss_den = np.sum(one_m_h * (mu0 ** 2), axis=0)
     tau2_mom = np.where(ss_den > 1e-12, np.maximum(0.0, ss_num / np.maximum(ss_den, 1e-12)), 0.05)
 
@@ -1148,6 +1155,7 @@ def fit_isocline_atom(
     X1: np.ndarray,
     gamma_override: np.ndarray | None = None,
     v_donor_override: np.ndarray | None = None,
+    phi_cell_override: np.ndarray | None = None,
     block_id: np.ndarray | None = None,
     offset_dg: np.ndarray | None = None,
     weights_dg: np.ndarray | None = None,
@@ -1233,11 +1241,17 @@ def fit_isocline_atom(
     wt_full = None if weights_dg is None else np.asarray(weights_dg, dtype=np.float64)
     bid_for_fixed = block_id if block_mode == "fixed_schur" else None
 
+    phi_cell = (
+        np.asarray(phi_cell_override, dtype=np.float64)
+        if phi_cell_override is not None
+        else rho_d[:, None] * psi_g[None, :]
+    )
     if gamma_override is None:
         tau2_0 = fit_smooth_dispersion_trend(
-            C_dg, L_d, kappa_d, rho_d, psi_g, np.zeros(D), X, offset_dg=off_full, block_id=bid_for_fixed,
+            C_dg, L_d, kappa_d, rho_d, psi_g, np.zeros(D), X,
+            offset_dg=off_full, block_id=bid_for_fixed, phi_cell_override=phi_cell_override,
         )
-        phi_0 = tau2_0[None, :] + rho_d[:, None] * psi_g[None, :]
+        phi_0 = tau2_0[None, :] + phi_cell
         gamma_d, v_donor = pairwise_hodge_gauge(
             C_dg, L_d, kappa_d, phi_0, geff_ratio=1.0, offset_dg=off_full, block_id=block_id, backend=backend,
         )
@@ -1246,9 +1260,10 @@ def fit_isocline_atom(
         v_donor = v_donor_override.copy() if v_donor_override is not None else np.zeros(D, dtype=np.float64)
 
     tau2_trend = fit_smooth_dispersion_trend(
-        C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X, offset_dg=off_full, block_id=bid_for_fixed,
+        C_dg, L_d, kappa_d, rho_d, psi_g, gamma_d, X,
+        offset_dg=off_full, block_id=bid_for_fixed, phi_cell_override=phi_cell_override,
     )
-    phi_dg = tau2_trend[None, :] + rho_d[:, None] * psi_g[None, :]
+    phi_dg = tau2_trend[None, :] + phi_cell
 
     eff_L = np.maximum(L_d * np.exp(gamma_d), 1e-12)
     expr = C_dg[active].sum(axis=0) > 0
@@ -1437,6 +1452,8 @@ def fit_paired_isocline_atom(
     rn: np.ndarray, rp: np.ndarray,
     psin: np.ndarray, psip: np.ndarray,
     X: np.ndarray, X0: np.ndarray, X1: np.ndarray,
+    phi_cell_n_override: np.ndarray | None = None,
+    phi_cell_p_override: np.ndarray | None = None,
     lfc_threshold: float = 0.0,
     backend: str = "auto",
 ):
@@ -1453,6 +1470,16 @@ def fit_paired_isocline_atom(
     Lnb = Ln[both]; Lpb = Lp[both]
     knb = kn[both]; kpb = kp[both]
     rnb = rn[both]; rpb = rp[both]
+    phi_cell_nb = (
+        np.asarray(phi_cell_n_override, dtype=np.float64)[both]
+        if phi_cell_n_override is not None
+        else rnb[:, None] * psin[None, :]
+    )
+    phi_cell_pb = (
+        np.asarray(phi_cell_p_override, dtype=np.float64)[both]
+        if phi_cell_p_override is not None
+        else rpb[:, None] * psip[None, :]
+    )
 
     expr = (Cnb.sum(axis=0) + Cpb.sum(axis=0)) > 0
     expr_idx = np.where(expr)[0]
@@ -1471,7 +1498,11 @@ def fit_paired_isocline_atom(
     res0 = y_diff - Qb @ (Qb.T @ y_diff)
     s2_diff = np.sum(res0 ** 2, axis=0) / max(Db - p, 1)
     tau2_e = np.full(Ge, float(np.clip(np.median(s2_diff) * 0.25, 1e-3, 1.0)))
-    phi_2d_full = np.full((2 * Db, G), float(np.median(tau2_e))) + r_2d[:, None] * psi_2d[None, :]
+    if phi_cell_n_override is not None or phi_cell_p_override is not None:
+        phi_cell_2d = np.vstack([phi_cell_nb, phi_cell_pb])
+    else:
+        phi_cell_2d = r_2d[:, None] * psi_2d[None, :]
+    phi_2d_full = np.full((2 * Db, G), float(np.median(tau2_e))) + phi_cell_2d
     gamma_2d, v_donor_2d = pairwise_hodge_gauge(C_2d, L_2d, k_2d, phi_2d_full, geff_ratio=1.0, backend=backend)
 
     Lnb_eff = np.maximum(Lnb * np.exp(gamma_2d[:Db]), 1e-12)
@@ -1480,14 +1511,18 @@ def fit_paired_isocline_atom(
     tot_e = (Cnb[:, expr_idx] + Cpb[:, expr_idx]).sum(axis=0)
     lm_e = np.log1p(tot_e / (2.0 * Db))
     m_avg = np.maximum(0.5 * (Cnb[:, expr_idx] + Cpb[:, expr_idx]), 0.5)
-    shot_e = np.mean(knb[:, None] / m_avg + kpb[:, None] / m_avg + (rnb[:, None] * psin[None, expr_idx] + rpb[:, None] * psip[None, expr_idx]), axis=0)
+    shot_e = np.mean(knb[:, None] / m_avg + kpb[:, None] / m_avg + (phi_cell_nb[:, expr_idx] + phi_cell_pb[:, expr_idx]), axis=0)
     t_raw = np.clip(0.5 * np.maximum(s2_diff - shot_e, 0.0), 1e-3, 2.0)
     if Ge >= 40:
-        tr_p, ok = _binned_median_trend(lm_e, t_raw, max_bins=8, min_per_bin=8)
-        tau2_e = np.clip(tr_p, 1e-3, 2.0) if ok else np.full(Ge, float(np.median(t_raw)))
+        tr_p, ok = _binned_median_trend(lm_e, t_raw, max_bins=8, min_per_bin=8, trim=(0.10, 0.90))
+        if ok:
+            tau2_e = np.clip(tr_p, 1e-3, 2.0)
+        else:
+            lo_t, hi_t = np.quantile(t_raw, [0.10, 0.90])
+            tau2_e = np.full(Ge, float(np.clip(np.mean(np.clip(t_raw, lo_t, hi_t)), 1e-3, 2.0)))
 
-    phin_e = tau2_e[None, :] + rnb[:, None] * psin[None, expr_idx]
-    phip_e = tau2_e[None, :] + rpb[:, None] * psip[None, expr_idx]
+    phin_e = tau2_e[None, :] + phi_cell_nb[:, expr_idx]
+    phip_e = tau2_e[None, :] + phi_cell_pb[:, expr_idx]
 
     pf = solve_paired_firth_qlf(
         Cnb[:, expr_idx], Cpb[:, expr_idx], Lnb_eff, Lpb_eff, knb, kpb, phin_e, phip_e, Xb, X0b,

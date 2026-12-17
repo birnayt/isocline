@@ -847,3 +847,159 @@ def test_single_cell_burst_psi_untruncated(backend):
     assert float(stats_out["psi_cell"][0, 0]) > 50.0, (
         f"psi_cell truncated to {stats_out['psi_cell'][0, 0]:.2f} on backend={backend}"
     )
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_small_rare_leaf_preserved_without_manifold_collapse(backend):
+    """Regression test: a 56-cell (~1%, 7 cells/donor x 8 donors) identifiable rare island is
+    accepted as an intact leaf instead of being rejected by min_split_cells=80 and collapsing
+    the entire manifold to K=1 under default basis='auto'."""
+    rng = np.random.default_rng(404)
+    D, n_per, G = 8, 700, 350
+    N = D * n_per
+    d_idx = np.repeat(np.arange(D), n_per)
+    c_idx = (d_idx >= 4).astype(int)
+    # 7 rare cells per donor (1% total = 56 cells < 10 * D = 80)
+    is_rare = np.zeros(N, dtype=bool)
+    for d in range(D):
+        is_rare[d * n_per : d * n_per + 7] = True
+
+    base = rng.normal(-6.0, 0.7, G)
+    t_main = rng.uniform(-1.0, 1.0, N)
+    log_r = base[None, :] + rng.normal(0.0, 0.12, (D, G))[d_idx]
+    log_r[:, 90:150] += np.outer(t_main, rng.choice([-1.0, 1.0], 60) * 1.2)
+    log_r[is_rare, 40:90] += 3.5
+    # Rare-only 4x DE on genes 0..20
+    log_r[is_rare & (c_idx == 1), :20] += np.log(4.0)
+    rates = np.exp(log_r)
+    rates /= rates.sum(axis=1, keepdims=True)
+    Y = sp.csr_matrix(rng.poisson(2500.0 * rates).astype(np.float64))
+    obs = pd.DataFrame({"d": [f"D{i}" for i in d_idx], "c": ["B" if ci else "A" for ci in c_idx]})
+    r = isocline.de(ad.AnnData(X=Y, obs=obs), "d", "~ c", "c[T.B]", basis="auto", backend=backend)
+
+    sig = r.table["padj"].values < 0.05
+    recall = float(sig[:20].mean())
+    fp = int(sig[20:].sum())
+    assert r.diagnostics["n_strata_total"] >= 2, "Manifold collapsed to K=1 on 56-cell rare island"
+    assert recall >= 0.80, f"Rare 1% recall collapsed to {recall:.3f} on backend={backend}"
+    assert fp <= 5, f"Excess false positives ({fp}) on 56-cell rare 1% test"
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_small_rare_leaf_invariances_and_contracts(backend):
+    """Regression test: a 48-cell (6 cells/donor x 8 donors) rare island stays intact as a single
+    leaf without manifold collapse and preserves non-empty strata, K_coarse_full/comp_labels
+    contracts, orthogonal Z rotation, cell-order permutation, and sparse==dense parity."""
+    from isocline.manifold import build_pure_graph_manifold
+
+    rng = np.random.default_rng(515)
+    D, n_per, G = 8, 300, 200
+    N = D * n_per
+    d_idx = np.repeat(np.arange(D), n_per)
+    c_idx = (d_idx >= 4).astype(int)
+    is_rare = np.zeros(N, dtype=bool)
+    for d in range(D):
+        is_rare[d * n_per : d * n_per + 6] = True  # 48 rare cells (2% < 10 * D = 80)
+
+    Z = rng.normal(0.0, 1.0, (N, 5))
+    Z[is_rare, 0] += 18.0
+    Z[is_rare, 1:] *= 0.8
+
+    X_des = np.column_stack([np.ones(D), (np.arange(D) >= 4).astype(float)])
+    mf = build_pure_graph_manifold(Z, d_idx, D, X_des)
+    K_st = mf["K_strata"]
+    strata = mf["strata"]
+    assert K_st >= 2, "Manifold collapsed to K=1 on 48-cell rare island"
+    rare_strata = np.unique(strata[is_rare])
+    assert len(rare_strata) == 1, "All 48 rare cells should stay intact in a single leaf"
+    assert int(np.sum(strata == rare_strata[0])) == int(is_rare.sum()), "Rare leaf should stay pure"
+    assert mf["K_coarse_full"] is not None and mf["K_coarse_full"].shape == (K_st, K_st)
+    assert mf["comp_labels"].shape == (N,)
+    assert int(mf["comp_labels"].min()) >= 0 and int(mf["comp_labels"].max()) < mf["n_comp"]
+    assert np.all(np.bincount(strata, minlength=K_st) > 0), "Empty stratum in final partition"
+
+    base = rng.normal(-6.0, 0.7, G)
+    t_main = rng.uniform(-1.0, 1.0, N)
+    log_r = base[None, :] + rng.normal(0.0, 0.1, (D, G))[d_idx]
+    log_r[:, 40:80] += np.outer(t_main, rng.choice([-1.0, 1.0], 40) * 1.2)
+    log_r[is_rare, :30] += 3.5
+    rates = np.exp(log_r)
+    rates /= rates.sum(axis=1, keepdims=True)
+    Y = sp.csr_matrix(rng.poisson(1500.0 * rates).astype(np.float64))
+    obs = pd.DataFrame({"d": [f"D{i}" for i in d_idx], "c": ["B" if ci else "A" for ci in c_idx]})
+
+    # 1. Orthogonal rotation invariance on supplied Z
+    Q_rot, _ = np.linalg.qr(rng.standard_normal((5, 5)))
+    a1 = ad.AnnData(X=Y, obs=obs); a1.obsm["X_pca"] = Z
+    a2 = ad.AnnData(X=Y, obs=obs); a2.obsm["X_pca"] = Z @ Q_rot
+    r1 = isocline.de(a1, "d", "~ c", "c[T.B]", basis="X_pca", backend=backend)
+    r2 = isocline.de(a2, "d", "~ c", "c[T.B]", basis="X_pca", backend=backend)
+    assert np.max(np.abs(r1.table["pval"].values - r2.table["pval"].values)) < 1e-8
+
+    # 2. Cell-order permutation invariance
+    perm = rng.permutation(N)
+    a3 = ad.AnnData(X=Y[perm], obs=obs.iloc[perm].reset_index(drop=True))
+    a3.obsm["X_pca"] = Z[perm]
+    r3 = isocline.de(a3, "d", "~ c", "c[T.B]", basis="X_pca", backend=backend)
+    assert np.max(np.abs(r1.table["pval"].values - r3.table["pval"].values)) < 1e-8
+
+    # 3. Sparse vs dense parity under basis='auto'
+    asp = ad.AnnData(X=Y, obs=obs)
+    adn = ad.AnnData(X=Y.toarray(), obs=obs)
+    rsp = isocline.de(asp, "d", "~ c", "c[T.B]", basis="auto", backend=backend)
+    rdn = isocline.de(adn, "d", "~ c", "c[T.B]", basis="auto", backend=backend)
+    assert rsp.diagnostics["n_strata_total"] >= 2
+    assert np.max(np.abs(rsp.table["pval"].values - rdn.table["pval"].values)) < 1e-6
+
+
+@pytest.mark.parametrize("backend", _available_backends())
+def test_two_disjoint_small_rare_islands_not_merged_under_pure_da(backend):
+    """Regression test: two distinct 48-cell rare populations separated by >10 sigma with pure
+    differential abundance (zero true DE) must stay in separate leaves instead of being rejoined
+    by post-Voronoi mutual-NN consolidation."""
+    from isocline.manifold import build_pure_graph_manifold
+
+    rng = np.random.default_rng(618)
+    D, n_main, G = 8, 300, 200
+    d_list, c_list, t_list = [], [], []
+    # Two distinct 48-cell rare types with opposite abundance shifts across conditions (pure DA, zero DE)
+    for d in range(D):
+        cond = 1 if d >= 4 else 0
+        n_r1 = 2 if cond == 0 else 10   # 4*2 + 4*10 = 48 cells
+        n_r2 = 10 if cond == 0 else 2   # 4*10 + 4*2 = 48 cells
+        d_list.extend([d] * (n_main + n_r1 + n_r2))
+        c_list.extend([cond] * (n_main + n_r1 + n_r2))
+        t_list.extend([0] * n_main + [1] * n_r1 + [2] * n_r2)
+
+    d_idx = np.asarray(d_list, dtype=np.int64)
+    c_idx = np.asarray(c_list, dtype=np.int64)
+    t_idx = np.asarray(t_list, dtype=np.int64)
+    N = len(d_idx)
+
+    Z = rng.normal(0.0, 1.0, (N, 5))
+    Z[t_idx == 1, 0] += 18.0
+    Z[t_idx == 2, 0] += 18.0
+    Z[t_idx == 2, 1] += 14.0
+
+    X_des = np.column_stack([np.ones(D), (np.arange(D) >= 4).astype(float)])
+    mf = build_pure_graph_manifold(Z, d_idx, D, X_des)
+    st = mf["strata"]
+    s1 = np.unique(st[t_idx == 1])
+    s2 = np.unique(st[t_idx == 2])
+    assert len(s1) == 1 and len(s2) == 1, f"Expected intact rare islands, got s1={s1}, s2={s2}"
+    assert s1[0] != s2[0], "Two disjoint 48-cell rare islands were erroneously merged"
+
+    # Zero true DE, strong marker differences between rare type 1 and rare type 2
+    base = rng.normal(-6.0, 0.6, G)
+    log_r = base[None, :] + rng.normal(0.0, 0.08, (D, G))[d_idx]
+    log_r[t_idx == 1, :30] += 3.5
+    log_r[t_idx == 2, 30:60] += 3.5
+    rates = np.exp(log_r)
+    rates /= rates.sum(axis=1, keepdims=True)
+    Y = sp.csr_matrix(rng.poisson(1500.0 * rates).astype(np.float64))
+    obs = pd.DataFrame({"d": [f"D{i}" for i in d_idx], "c": ["B" if ci else "A" for ci in c_idx]})
+    adata = ad.AnnData(X=Y, obs=obs)
+    adata.obsm["X_pca"] = Z
+    res = isocline.de(adata, "d", "~ c", "c[T.B]", basis="X_pca", backend=backend)
+    n_fp = int((res.table["padj"].values < 0.05).sum())
+    assert n_fp == 0, f"Expected 0 BH FPs on pure-DA two-island null, got {n_fp} on backend={backend}"

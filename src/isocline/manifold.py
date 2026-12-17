@@ -82,8 +82,11 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
     # Top-down recursive identifiability-preserving splitting:
     # For N > 500k, run exact streaming chunked inertia/2-means on each active stratum (O(N * r * log K)!)
     # For N <= 500k, operate directly on index arrays (zero-copy views).
-    # Minimum cells per child stratum to avoid tiny noisy 1-cell micro-splits while still capturing ~1% rare niches!
-    min_child_cells = max(2 * (p + 1), D * 10, N // 200)
+    # Separate minimum accepted leaf size from further-splitting eligibility so small identifiable
+    # rare populations (e.g. ~1% niches with >= 2 cells/donor) are preserved as intact leaves
+    # instead of being rejected on the first split and collapsing the manifold to K = 1.
+    min_leaf_cells = max(2 * (p + 1), D * 2)
+    min_split_cells = max(2 * (p + 1), D * 10, N // 200)
 
     # Maintain stratum assignments and a priority list of splittable strata sorted by total within-stratum variance
     strata = np.zeros(N, dtype=np.int64)
@@ -112,7 +115,7 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
 
         idx_k = np.where(strata == best_k)[0]
         n_k = len(idx_k)
-        if n_k < 2 * min_child_cells:
+        if n_k < 2 * min_leaf_cells:
             splittable[best_k] = False
             continue
 
@@ -159,10 +162,43 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
             c0 = Z_k[lab_k == 0].mean(axis=0)
             c1 = Z_k[lab_k == 1].mean(axis=0)
 
-        # Verify BOTH children preserve design identifiability & minimum cell support!
-        if n0 < min_child_cells or n1 < min_child_cells:
+        # Verify BOTH children preserve design identifiability & minimum leaf support!
+        if n0 < min_leaf_cells or n1 < min_leaf_cells:
             splittable[best_k] = False
             continue
+        # Only accept a sub-min_split_cells leaf when the split isolates a clearly disjoint mode
+        # (Ashman's D >= 6.0 along the split axis, i.e. 3x the textbook bimodality threshold of 2.0
+        # / >4 sigma separation), preventing noisy fringe peeling on continuous manifolds while
+        # preserving isolated rare niches.
+        if min(n0, n1) < min_split_cells:
+            u_vec = c1 - c0
+            u_norm = float(np.linalg.norm(u_vec))
+            if u_norm <= 1e-12:
+                splittable[best_k] = False
+                continue
+            u_dir = u_vec / u_norm
+            m0 = float(np.dot(c0, u_dir))
+            m1 = float(np.dot(c1, u_dir))
+            if n_k > 400_000:
+                ss0, ss1 = 0.0, 0.0
+                for st in range(0, n_k, blk):
+                    en = min(n_k, st + blk)
+                    proj_b = (Z[idx_k[st:en]] - mean_z[None, :]) @ u_dir
+                    lb = lab_k[st:en]
+                    m_b1 = (lb == 1)
+                    if np.any(~m_b1):
+                        ss0 += float(np.sum((proj_b[~m_b1] - m0) ** 2))
+                    if np.any(m_b1):
+                        ss1 += float(np.sum((proj_b[m_b1] - m1) ** 2))
+                v0, v1 = ss0 / float(n0), ss1 / float(n1)
+            else:
+                proj = Z_k @ u_dir
+                v0 = float(np.var(proj[lab_k == 0]))
+                v1 = float(np.var(proj[lab_k == 1]))
+            ashman_d = float(np.sqrt(2.0) * abs(m1 - m0) / max(np.sqrt(v0 + v1), 1e-12))
+            if ashman_d < 6.0:
+                splittable[best_k] = False
+                continue
         d_k = donor_idx[idx_k]
         dc0 = np.bincount(d_k[lab_k == 0], minlength=D)
         dc1 = np.bincount(d_k[lab_k == 1], minlength=D)
@@ -192,8 +228,8 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
                 in_c1 += float(np.sum(d1 * d1))
         inertias[best_k] = in_c0
         inertias.append(in_c1)
-        splittable[best_k] = True
-        splittable.append(True)
+        splittable[best_k] = (n0 >= 2 * min_leaf_cells)
+        splittable.append(n1 >= 2 * min_leaf_cells)
 
     K_tot = K_cur
     if K_tot <= 1:
@@ -234,6 +270,47 @@ def build_pure_graph_manifold(Z: np.ndarray, donor_idx: np.ndarray, D: int, X: n
         strata = remap[strata]
         L_pts = L_pts[non_empty_ids]
         K_tot = len(non_empty_ids)
+
+    # Rejoin small leaves (< min_split_cells) that were peeled off from different parent branches
+    # of the same rare island and land as mutual nearest neighbors after Voronoi polish,
+    # keeping genuinely disjoint rare populations separated (Ashman's D >= 6.0).
+    cnt_final = np.bincount(strata, minlength=K_tot)
+    while K_tot > 2:
+        small = cnt_final < min_split_cells
+        if int(np.sum(small)) < 2:
+            break
+        L_n2 = np.sum(L_pts ** 2, axis=1)
+        d2_m = np.maximum(L_n2[:, None] + L_n2[None, :] - 2.0 * (L_pts @ L_pts.T), 0.0)
+        np.fill_diagonal(d2_m, np.inf)
+        nn = np.argmin(d2_m, axis=1)
+        best_pair = None
+        best_d2 = np.inf
+        for i_s in np.where(small)[0]:
+            j_s = int(nn[i_s])
+            if j_s > i_s and small[j_s] and int(nn[j_s]) == i_s:
+                _u = L_pts[j_s] - L_pts[i_s]
+                _u = _u / max(float(np.linalg.norm(_u)), 1e-300)
+                _pi = (Z[strata == i_s] - mean_z[None, :]) @ _u
+                _pj = (Z[strata == j_s] - mean_z[None, :]) @ _u
+                if float(np.sqrt(2.0) * abs(_pj.mean() - _pi.mean()) / max(np.sqrt(float(np.var(_pi)) + float(np.var(_pj))), 1e-12)) >= 6.0:
+                    continue
+                if float(d2_m[i_s, j_s]) < best_d2:
+                    best_d2 = float(d2_m[i_s, j_s])
+                    best_pair = (int(i_s), j_s)
+        if best_pair is None:
+            break
+        i_m, j_m = best_pair
+        c_tot = cnt_final[i_m] + cnt_final[j_m]
+        L_pts[i_m] = (cnt_final[i_m] * L_pts[i_m] + cnt_final[j_m] * L_pts[j_m]) / float(c_tot)
+        strata[strata == j_m] = i_m
+        keep_m = np.ones(K_tot, dtype=bool)
+        keep_m[j_m] = False
+        remap_m = np.full(K_tot, -1, dtype=np.int64)
+        remap_m[keep_m] = np.arange(K_tot - 1, dtype=np.int64)
+        strata = remap_m[strata]
+        L_pts = L_pts[keep_m]
+        cnt_final = np.bincount(strata, minlength=K_tot - 1)
+        K_tot -= 1
 
     if K_tot <= 1:
         return {
